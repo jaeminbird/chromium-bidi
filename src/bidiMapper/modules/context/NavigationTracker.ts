@@ -31,6 +31,7 @@ import {uuidv4} from '../../../utils/uuid.js';
 import type {EventManager} from '../session/EventManager.js';
 
 export enum NavigationEventName {
+  DownloadWillBegin = ChromiumBidi.BrowsingContext.EventNames.DownloadWillBegin,
   FragmentNavigated = ChromiumBidi.BrowsingContext.EventNames.FragmentNavigated,
   NavigationAborted = ChromiumBidi.BrowsingContext.EventNames.NavigationAborted,
   NavigationFailed = ChromiumBidi.BrowsingContext.EventNames.NavigationFailed,
@@ -61,6 +62,10 @@ export class NavigationState {
   #eventManager: EventManager;
   committed: Deferred<void> = new Deferred<void>();
   isFragmentNavigation?: boolean;
+  /**
+   * HTTP status of the navigation's document response, if it was received.
+   */
+  responseStatus?: number;
 
   get isInitial(): boolean {
     return this.#isInitial;
@@ -131,7 +136,10 @@ export class NavigationState {
     if (
       !this.#isInitial &&
       !this.#finished.isFinished &&
-      navigationResult.eventName !== NavigationEventName.Load
+      navigationResult.eventName !== NavigationEventName.Load &&
+      // `browsingContext.downloadWillBegin` carries download details and is
+      // emitted by the browsing context.
+      navigationResult.eventName !== NavigationEventName.DownloadWillBegin
     ) {
       this.#eventManager.registerEvent(
         {
@@ -166,6 +174,14 @@ export class NavigationState {
 
   load(): void {
     this.#finish(new NavigationResult(NavigationEventName.Load));
+  }
+
+  /**
+   * The navigation was handed off to a download. Per HTML "handle as a
+   * download", this ends the navigation without a navigation failure.
+   */
+  downloadWillBegin(): void {
+    this.#finish(new NavigationResult(NavigationEventName.DownloadWillBegin));
   }
 
   fail(message: string): void {
@@ -533,7 +549,51 @@ export class NavigationTracker {
    * that the navigation failed.
    */
   networkLoadingFailed(loaderId: string, errorText: string): void {
-    this.#loaderIdToNavigationsMap.get(loaderId)?.fail(errorText);
+    const navigation = this.#loaderIdToNavigationsMap.get(loaderId);
+    if (navigation === undefined) {
+      return;
+    }
+    if (
+      errorText === 'net::ERR_ABORTED' &&
+      this.#mayBecomeDownload(navigation)
+    ) {
+      // CDP hands a navigation off to a download by aborting its load with
+      // `net::ERR_ABORTED` before `Browser.downloadWillBegin`. Per HTML
+      // "handle as a download", such a navigation does not fail, so keep it
+      // pending until the download begins.
+      this.#logger?.(LogType.debug)?.(
+        `navigation ${navigation.navigationId} aborted, expecting download`,
+      );
+      return;
+    }
+    navigation.fail(errorText);
+  }
+
+  /**
+   * Records the HTTP status of the document response of a navigation.
+   */
+  networkResponseReceived(loaderId: string, status: number): void {
+    const navigation = this.#loaderIdToNavigationsMap.get(loaderId);
+    if (navigation !== undefined) {
+      navigation.responseStatus = status;
+    }
+  }
+
+  /**
+   * Whether an aborted navigation can be a navigation that is handed off to a
+   * download: it received a response with content but did not commit.
+   */
+  #mayBecomeDownload(navigation: NavigationState): boolean {
+    return (
+      navigation === this.#pendingNavigation &&
+      !navigation.isInitial &&
+      navigation.isFragmentNavigation === false &&
+      !navigation.committed.isFinished &&
+      navigation.responseStatus !== undefined &&
+      // "204 No Content" and "205 Reset Content" never become downloads.
+      navigation.responseStatus !== 204 &&
+      navigation.responseStatus !== 205
+    );
   }
 
   /**
@@ -568,8 +628,9 @@ export class NavigationTracker {
       return null;
     }
 
-    const navigationId = this.#pendingNavigation.navigationId;
+    const navigation = this.#pendingNavigation;
     this.#pendingNavigation = undefined;
-    return navigationId;
+    navigation.downloadWillBegin();
+    return navigation.navigationId;
   }
 }

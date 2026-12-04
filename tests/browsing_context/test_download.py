@@ -26,7 +26,9 @@ from test_helpers import (
     goto_url,
     send_JSON_command,
     subscribe,
+    wait_for_command,
     wait_for_event,
+    wait_for_events,
 )
 
 # Can be the same through tests for testing behavior of multiple downloads.
@@ -257,6 +259,7 @@ async def test_browsing_context_download_navigation(
         websocket,
         [
             "browsingContext.navigationStarted",
+            "browsingContext.navigationFailed",
             "browsingContext.downloadWillBegin",
             "browsingContext.downloadEnd",
         ],
@@ -267,8 +270,10 @@ async def test_browsing_context_download_navigation(
     nav_event = await wait_for_event(websocket, "browsingContext.navigationStarted")
     navigation_id = nav_event["params"]["navigation"]
 
-    will_begin_event = await wait_for_event(
-        websocket, "browsingContext.downloadWillBegin"
+    # A navigation handed off to a download does not fail.
+    will_begin_event = await wait_for_events(
+        websocket,
+        ["browsingContext.downloadWillBegin", "browsingContext.navigationFailed"],
     )
     assert will_begin_event == {
         "method": "browsingContext.downloadWillBegin",
@@ -285,7 +290,10 @@ async def test_browsing_context_download_navigation(
     }
     download_id = will_begin_event["params"]["download"]
 
-    end_event = await wait_for_event(websocket, "browsingContext.downloadEnd")
+    end_event = await wait_for_events(
+        websocket,
+        ["browsingContext.downloadEnd", "browsingContext.navigationFailed"],
+    )
     assert end_event == {
         "method": "browsingContext.downloadEnd",
         "params": {
@@ -299,6 +307,62 @@ async def test_browsing_context_download_navigation(
             "userContext": "default",
         },
         "type": "event",
+    }
+
+
+@pytest.mark.asyncio
+async def test_browsing_context_navigate_to_download(
+    websocket,
+    context_id,
+    url_download,
+    content,
+    tmp_path,
+):
+    await execute_command(
+        websocket,
+        {
+            "method": "browser.setDownloadBehavior",
+            "params": {
+                "downloadBehavior": {
+                    "type": "allowed",
+                    "destinationFolder": str(tmp_path),
+                },
+            },
+        },
+    )
+
+    await subscribe(
+        websocket,
+        [
+            "browsingContext.navigationFailed",
+            "browsingContext.downloadWillBegin",
+        ],
+    )
+
+    download_url = url_download(FILE_NAME, content)
+    command_id = await send_JSON_command(
+        websocket,
+        {
+            "method": "browsingContext.navigate",
+            "params": {
+                "context": context_id,
+                "url": download_url,
+                "wait": "complete",
+            },
+        },
+    )
+
+    will_begin_event = await wait_for_events(
+        websocket,
+        ["browsingContext.downloadWillBegin", "browsingContext.navigationFailed"],
+    )
+    assert will_begin_event["method"] == "browsingContext.downloadWillBegin"
+    navigation_id = will_begin_event["params"]["navigation"]
+
+    # Per spec, the navigation ends when the download starts.
+    assert await wait_for_command(websocket, command_id) == {
+        "navigation": navigation_id,
+        "url": download_url,
     }
 
 

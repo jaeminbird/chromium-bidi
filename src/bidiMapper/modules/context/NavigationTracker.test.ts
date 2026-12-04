@@ -317,6 +317,36 @@ describe('NavigationTracker', () => {
       );
       assert.equal(navigationTracker.url, INITIAL_URL);
     });
+
+    it('handed off to a download', async () => {
+      const navigation = navigationTracker.createPendingNavigation(SOME_URL);
+      navigationTracker.frameStartedNavigating(
+        SOME_URL,
+        LOADER_ID,
+        'differentDocument',
+      );
+      assertNavigationEvent(
+        ChromiumBidi.BrowsingContext.EventNames.NavigationStarted,
+        navigation.navigationId,
+        SOME_URL,
+      );
+
+      navigationTracker.networkResponseReceived(LOADER_ID, 200);
+      navigationTracker.networkLoadingFailed(LOADER_ID, 'net::ERR_ABORTED');
+      assert.isFalse(navigation.isFinished);
+
+      assert.equal(
+        navigationTracker.downloadWillBegin(),
+        navigation.navigationId,
+      );
+
+      assertNoNavigationEvents();
+      assert.equal(
+        (await navigation.finished).eventName,
+        NavigationEventName.DownloadWillBegin,
+      );
+      assert.equal(navigationTracker.url, INITIAL_URL);
+    });
   });
 
   describe('Renderer initiated navigation', () => {
@@ -512,6 +542,103 @@ describe('NavigationTracker', () => {
         navigationTracker.networkLoadingFailed(LOADER_ID, ERROR_MESSAGE);
 
         assert.isNull(navigationTracker.downloadWillBegin());
+      });
+
+      it('handed off to a download does not fail', () => {
+        navigationTracker.frameStartedNavigating(
+          ANOTHER_URL,
+          LOADER_ID,
+          'differentDocument',
+        );
+        const navigationId = navigationTracker.currentNavigationId;
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationStarted,
+          navigationId,
+          ANOTHER_URL,
+        );
+
+        // CDP aborts the load before reporting the download.
+        navigationTracker.networkResponseReceived(LOADER_ID, 200);
+        navigationTracker.networkLoadingFailed(LOADER_ID, 'net::ERR_ABORTED');
+        assertNoNavigationEvents();
+
+        assert.equal(navigationTracker.downloadWillBegin(), navigationId);
+        assertNoNavigationEvents();
+        assert.isNull(navigationTracker.downloadWillBegin());
+      });
+
+      it('aborted after a 204 response fails', () => {
+        navigationTracker.frameStartedNavigating(
+          ANOTHER_URL,
+          LOADER_ID,
+          'differentDocument',
+        );
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationStarted,
+          sinon.match.any,
+          ANOTHER_URL,
+        );
+
+        navigationTracker.networkResponseReceived(LOADER_ID, 204);
+        navigationTracker.networkLoadingFailed(LOADER_ID, 'net::ERR_ABORTED');
+
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationFailed,
+          sinon.match.any,
+          ANOTHER_URL,
+        );
+      });
+
+      it('aborted before a response fails', () => {
+        navigationTracker.frameStartedNavigating(
+          ANOTHER_URL,
+          LOADER_ID,
+          'differentDocument',
+        );
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationStarted,
+          sinon.match.any,
+          ANOTHER_URL,
+        );
+
+        navigationTracker.networkLoadingFailed(LOADER_ID, 'net::ERR_ABORTED');
+
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationFailed,
+          sinon.match.any,
+          ANOTHER_URL,
+        );
+      });
+
+      it('aborted while waiting for a download fails on a new navigation', () => {
+        navigationTracker.frameStartedNavigating(
+          ANOTHER_URL,
+          LOADER_ID,
+          'differentDocument',
+        );
+        const navigationId = navigationTracker.currentNavigationId;
+        assertNavigationEvent(
+          ChromiumBidi.BrowsingContext.EventNames.NavigationStarted,
+          navigationId,
+          ANOTHER_URL,
+        );
+        navigationTracker.networkResponseReceived(LOADER_ID, 200);
+        navigationTracker.networkLoadingFailed(LOADER_ID, 'net::ERR_ABORTED');
+        assertNoNavigationEvents();
+
+        navigationTracker.frameStartedNavigating(
+          YET_ANOTHER_URL,
+          ANOTHER_LOADER_ID,
+          'differentDocument',
+        );
+
+        sinon.assert.calledWith(
+          eventManager.registerEvent,
+          sinon.match({
+            method: ChromiumBidi.BrowsingContext.EventNames.NavigationFailed,
+            params: sinon.match({navigation: navigationId}),
+          }),
+        );
       });
 
       it('BackForwardCacheRestore matches pending navigation and finishes on commit', () => {

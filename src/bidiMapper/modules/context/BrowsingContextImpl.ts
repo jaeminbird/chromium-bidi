@@ -552,6 +552,17 @@ export class BrowsingContextImpl {
       );
     });
 
+    cdpTargetClientSubscriber.on('Network.responseReceived', (params) => {
+      // Required to tell a navigation handed off to a download from a failed
+      // one.
+      if (params.type === 'Document') {
+        this.#navigationTracker.networkResponseReceived(
+          params.requestId,
+          params.response.status,
+        );
+      }
+    });
+
     cdpTargetClientSubscriber.on('Page.fileChooserOpened', (params) => {
       if (this.id !== params.frameId) {
         return;
@@ -1253,6 +1264,12 @@ export class BrowsingContextImpl {
           frameId: this.id,
         },
       );
+
+      if (cdpNavigateResult.errorText && cdpNavigateResult.isDownload) {
+        // The navigation was handed off to a download. It is finished by
+        // `Browser.downloadWillBegin`.
+        return;
+      }
 
       if (cdpNavigateResult.errorText) {
         // If navigation failed, no pending navigation is left.
